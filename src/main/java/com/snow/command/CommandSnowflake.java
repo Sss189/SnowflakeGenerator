@@ -27,7 +27,7 @@ public class CommandSnowflake extends CommandBase {
 
     @Override
     public String getUsage(ICommandSender sender) {
-        return "commands.snowflake.usage";
+        return "/snowflake <x> <y> <z> <block> [maxRadius] [numParticles] [persistent] [replaceAirOnly] - Generates a 2D snowflake. Use 'true' or 'false' for boolean parameters.";
     }
 
     @Override
@@ -42,16 +42,17 @@ public class CommandSnowflake extends CommandBase {
         int maxRadius = args.length > 4 ? parseInt(args[4]) : 30;
         int numParticles = args.length > 5 ? parseInt(args[5]) : 300;
         boolean persistent = args.length > 6 ? parseBoolean(args[6]) : true;
+        boolean replaceAirOnly = args.length > 7 ? parseBoolean(args[7]) : false;
 
         new Thread(() -> {
             try {
-                generate2DSnowflake(world, center, blockState, maxRadius, numParticles, persistent);
+                generate2DSnowflake(world, center, blockState, maxRadius, numParticles, persistent, replaceAirOnly);
             } catch (Exception e) {
                 e.printStackTrace();
             }
         }).start();
 
-        notifyCommandListener(sender, this, "commands.snowflake.started", center.getX(), center.getY(), center.getZ());
+      //  notifyCommandListener(sender, this, "commands.snowflake.started", center.getX(), center.getY(), center.getZ());
     }
 
     public static class SnowflakeHandler {
@@ -80,8 +81,15 @@ public class CommandSnowflake extends CommandBase {
                 }
 
                 if (task.isValid()) {
-                    task.world.setBlockState(task.pos, task.blockState);
-                    processed++;
+                    if (task.replaceAirOnly) {
+                        if (task.world.getBlockState(task.pos).getBlock() == Blocks.AIR) {
+                            task.world.setBlockState(task.pos, task.blockState);
+                            processed++;
+                        }
+                    } else {
+                        task.world.setBlockState(task.pos, task.blockState);
+                        processed++;
+                    }
                 }
             }
         }
@@ -154,11 +162,13 @@ public class CommandSnowflake extends CommandBase {
         final World world;
         final BlockPos pos;
         final IBlockState blockState;
+        final boolean replaceAirOnly;
 
-        SnowflakeTask(World world, BlockPos pos, IBlockState blockState) {
+        SnowflakeTask(World world, BlockPos pos, IBlockState blockState, boolean replaceAirOnly) {
             this.world = world;
             this.pos = pos;
             this.blockState = blockState;
+            this.replaceAirOnly = replaceAirOnly;
         }
 
         boolean isValid() {
@@ -170,8 +180,8 @@ public class CommandSnowflake extends CommandBase {
         final Set<BlockPos> occupied;
         final boolean persistent;
 
-        CompletionMarkerTask(World world, Set<BlockPos> occupied, boolean persistent) {
-            super(world, BlockPos.ORIGIN, null);
+        CompletionMarkerTask(World world, Set<BlockPos> occupied, boolean persistent, boolean replaceAirOnly) {
+            super(world, BlockPos.ORIGIN, null, replaceAirOnly);
             this.occupied = occupied;
             this.persistent = persistent;
         }
@@ -202,11 +212,11 @@ public class CommandSnowflake extends CommandBase {
     }
 
     private void generate2DSnowflake(World world, BlockPos center, IBlockState blockState,
-                                     int maxRadius, int numParticles, boolean persistent) {
+                                     int maxRadius, int numParticles, boolean persistent, boolean replaceAirOnly) {
         Set<BlockPos> occupied = Collections.synchronizedSet(new HashSet<>());
         int[] maxRadiusAxis = new int[6];
         occupied.add(center);
-        SnowflakeHandler.TASK_QUEUE.add(new SnowflakeTask(world, center, blockState));
+        SnowflakeHandler.TASK_QUEUE.add(new SnowflakeTask(world, center, blockState, replaceAirOnly));
 
         for (int i = 0; i < numParticles; i++) {
             BlockPos particlePos = spawnParticleAtEdge(center, maxRadius);
@@ -220,14 +230,14 @@ public class CommandSnowflake extends CommandBase {
                 }
 
                 if (checkAttachmentConditions(world, particlePos, occupied)) {
-                    processAttachment(world, center, particlePos, blockState, occupied, maxRadiusAxis);
+                    processAttachment(world, center, particlePos, blockState, occupied, maxRadiusAxis, replaceAirOnly);
                     attached = true;
                 }
             }
         }
 
         // 添加完成标记
-        SnowflakeHandler.TASK_QUEUE.add(new CompletionMarkerTask(world, occupied, persistent));
+        SnowflakeHandler.TASK_QUEUE.add(new CompletionMarkerTask(world, occupied, persistent, replaceAirOnly));
     }
     private BlockPos spawnParticleAtEdge(BlockPos center, int radius) {
         double angle = Math.random() * 2 * Math.PI;
@@ -256,7 +266,7 @@ public class CommandSnowflake extends CommandBase {
         return center.distanceSq(pos) > (maxRadius + 5) * (maxRadius + 5);
     }
     private void processAttachment(World world, BlockPos center, BlockPos pos,
-                                   IBlockState blockState, Set<BlockPos> occupied, int[] maxRadiusAxis) {
+                                   IBlockState blockState, Set<BlockPos> occupied, int[] maxRadiusAxis, boolean replaceAirOnly) {
         double dx = pos.getX() - center.getX();
         double dz = pos.getZ() - center.getZ();
         double theta = Math.atan2(dz, dx);
@@ -269,12 +279,12 @@ public class CommandSnowflake extends CommandBase {
             Set<BlockPos> symmetricSet = generateSymmetricalPositions(pos, center);
             symmetricSet.forEach(p -> {
                 if (!occupied.contains(p)) {
-                    SnowflakeHandler.TASK_QUEUE.add(new SnowflakeTask(world, p, blockState));
+                    SnowflakeHandler.TASK_QUEUE.add(new SnowflakeTask(world, p, blockState, replaceAirOnly));
                     occupied.add(p);
                 }
             });
             updateAxisRadius(center, pos, axisIndex, maxRadiusAxis);
-            enforceAxisContinuity(world, center, blockState, axisIndex, maxRadiusAxis[axisIndex], occupied);
+            enforceAxisContinuity(world, center, blockState, axisIndex, maxRadiusAxis[axisIndex], occupied, replaceAirOnly);
         }
     }
 
@@ -321,23 +331,6 @@ public class CommandSnowflake extends CommandBase {
         return positions;
     }
 
-    private void placeBlockSafely(World world, BlockPos pos, IBlockState block, Set<BlockPos> occupied) {
-        if (world.isBlockLoaded(pos)) {
-            world.setBlockState(pos, block);
-            occupied.add(pos);
-        }
-
-        // 在 placeBlockSafely 中增加动态加载
-        if (!world.isBlockLoaded(pos)) {
-            if (world instanceof WorldServer) {
-                WorldServer ws = (WorldServer)world;
-                ws.getChunkProvider().loadChunk(pos.getX() >> 4, pos.getZ() >> 4);
-            }
-        }
-
-
-    }
-
     private void updateAxisRadius(BlockPos center, BlockPos pos, int axis, int[] maxRadiusAxis) {
         int dist = (int) Math.sqrt(
                 (pos.getX()-center.getX())*(pos.getX()-center.getX()) +
@@ -349,7 +342,7 @@ public class CommandSnowflake extends CommandBase {
     }
 
     private void enforceAxisContinuity(World world, BlockPos center, IBlockState block,
-                                       int axis, int currentRadius, Set<BlockPos> occupied) {
+                                       int axis, int currentRadius, Set<BlockPos> occupied, boolean replaceAirOnly) {
         double angle = AXIS_ANGLES[axis];
         for (int r = 0; r <= currentRadius; r++) {
             BlockPos p = new BlockPos(
@@ -358,7 +351,8 @@ public class CommandSnowflake extends CommandBase {
                     center.getZ() + (int)(r * Math.sin(angle))
             );
             if (!occupied.contains(p)) {
-                placeBlockSafely(world, p, block, occupied);
+                SnowflakeHandler.TASK_QUEUE.add(new SnowflakeTask(world, p, block, replaceAirOnly));
+                occupied.add(p);
             }
         }
     }

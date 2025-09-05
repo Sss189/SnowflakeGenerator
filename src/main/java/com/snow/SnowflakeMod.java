@@ -17,4 +17,4 @@ public class SnowflakeMod {
 
 
 }///snowflake ~ ~ ~ minecraft:ice 25 500
-///snowflake ~ ~ ~ minecraft:snow 30 300 false
+///snowflake ~ ~ ~ minecraft:snow 30 300 true true
