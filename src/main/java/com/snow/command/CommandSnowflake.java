@@ -7,12 +7,14 @@ import net.minecraft.init.Blocks;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.util.EnumParticleTypes;
 import net.minecraft.util.math.BlockPos;
+import net.minecraft.util.math.Vec3d;
 import net.minecraft.world.World;
 import net.minecraft.world.WorldServer;
 import net.minecraftforge.fml.common.eventhandler.SubscribeEvent;
 import net.minecraftforge.fml.common.gameevent.TickEvent;
 
 import java.util.*;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
 
 public class CommandSnowflake extends CommandBase {
@@ -27,7 +29,7 @@ public class CommandSnowflake extends CommandBase {
 
     @Override
     public String getUsage(ICommandSender sender) {
-        return "/snowflake <x> <y> <z> <block> [maxRadius] [numParticles] [persistent] [replaceAirOnly] - Generates a 2D snowflake. Use 'true' or 'false' for boolean parameters.";
+        return "/snowflake <x> <y> <z> <block_or_particle> [isParticle] [maxRadius] [numParticles] [pitch] [yaw] [particleSpacing] [persistent] [replaceAirOnly]";
     }
 
     @Override
@@ -35,24 +37,105 @@ public class CommandSnowflake extends CommandBase {
         if (args.length < 4) throw new WrongUsageException("commands.snowflake.usage");
 
         BlockPos center = parseBlockPos(sender, args, 0, false);
-        Block block = CommandBase.getBlockByText(sender, args[3]);
-        IBlockState blockState = block.getDefaultState();
         World world = sender.getEntityWorld();
+        String materialName = args[3];
 
-        int maxRadius = args.length > 4 ? parseInt(args[4]) : 30;
-        int numParticles = args.length > 5 ? parseInt(args[5]) : 300;
-        boolean persistent = args.length > 6 ? parseBoolean(args[6]) : true;
-        boolean replaceAirOnly = args.length > 7 ? parseBoolean(args[7]) : false;
+        int argOffset = 4;
+        boolean isParticle = false;
+        if (args.length > argOffset && (args[argOffset].equalsIgnoreCase("true") || args[argOffset].equalsIgnoreCase("false"))) {
+            isParticle = parseBoolean(args[argOffset]);
+            argOffset++;
+        }
+
+        IBlockState blockState = null;
+        EnumParticleTypes particleType = null;
+
+        if (isParticle) {
+            particleType = EnumParticleTypes.getByName(materialName);
+            if (particleType == null) {
+                try {
+                    particleType = EnumParticleTypes.valueOf(materialName.toUpperCase());
+                } catch (IllegalArgumentException e) {
+                    throw new CommandException("Invalid particle type: " + materialName);
+                }
+            }
+        } else {
+            Block block = CommandBase.getBlockByText(sender, materialName);
+            blockState = block.getDefaultState();
+        }
+
+        int maxRadius = 30;
+        int numParticles = 300;
+        double pitch = 0.0;
+        double yaw = 0.0;
+        double particleSpacing = isParticle ? 0.25 : 1.0;
+        boolean persistent = true;
+        boolean replaceAirOnly = false;
+
+        List<Double> numberArgs = new ArrayList<>();
+        List<Boolean> booleanArgs = new ArrayList<>();
+
+        for (int i = argOffset; i < args.length; i++) {
+            String s = args[i].toLowerCase();
+            if (s.equals("true") || s.equals("false")) {
+                booleanArgs.add(Boolean.parseBoolean(s));
+            } else {
+                try {
+                    numberArgs.add(Double.parseDouble(s));
+                } catch (NumberFormatException e) {
+                    throw new CommandException("Invalid parameter: " + args[i]);
+                }
+            }
+        }
+
+        int numIdx = 0;
+        if (numIdx < numberArgs.size()) maxRadius = numberArgs.get(numIdx++).intValue();
+        if (numIdx < numberArgs.size()) numParticles = numberArgs.get(numIdx++).intValue();
+        if (numIdx < numberArgs.size()) pitch = numberArgs.get(numIdx++);
+        if (numIdx < numberArgs.size()) yaw = numberArgs.get(numIdx++);
+        if (numIdx < numberArgs.size()) particleSpacing = numberArgs.get(numIdx++);
+
+        int boolIdx = 0;
+        if (boolIdx < booleanArgs.size()) persistent = booleanArgs.get(boolIdx++);
+        if (boolIdx < booleanArgs.size()) replaceAirOnly = booleanArgs.get(boolIdx++);
+
+        final IBlockState finalBlockState = blockState;
+        final EnumParticleTypes finalParticleType = particleType;
+        final boolean finalIsParticle = isParticle;
+        final int finalMaxRadius = maxRadius;
+        final int finalNumParticles = numParticles;
+        final double finalPitch = pitch;
+        final double finalYaw = yaw;
+        final double finalSpacing = particleSpacing;
+        final boolean finalPersistent = persistent;
+        final boolean finalReplaceAir = replaceAirOnly;
 
         new Thread(() -> {
             try {
-                generate2DSnowflake(world, center, blockState, maxRadius, numParticles, persistent, replaceAirOnly);
+                generate2DSnowflake(world, center, finalBlockState, finalParticleType, finalIsParticle,
+                        finalMaxRadius, finalNumParticles, finalPitch, finalYaw, finalSpacing, finalPersistent, finalReplaceAir);
             } catch (Exception e) {
                 e.printStackTrace();
             }
         }).start();
+    }
 
-      //  notifyCommandListener(sender, this, "commands.snowflake.started", center.getX(), center.getY(), center.getZ());
+    private static class Point2D {
+        final int x, y;
+        Point2D(int x, int y) { this.x = x; this.y = y; }
+
+        @Override
+        public boolean equals(Object o) {
+            if (this == o) return true;
+            if (o == null || getClass() != o.getClass()) return false;
+            Point2D point2D = (Point2D) o;
+            return x == point2D.x && y == point2D.y;
+        }
+
+        @Override
+        public int hashCode() {
+            return Objects.hash(x, y);
+        }
     }
 
     public static class SnowflakeHandler {
@@ -60,10 +143,25 @@ public class CommandSnowflake extends CommandBase {
         private static final List<RemovalTask> REMOVAL_TASKS = Collections.synchronizedList(new ArrayList<>());
         private static final List<ParticleTask> PARTICLE_TASKS = Collections.synchronizedList(new ArrayList<>());
 
+        // 新增：维护正在生成的粒子会话，确保生成期间不消失
+        public static final Map<UUID, GenerationSession> ACTIVE_SESSIONS = new ConcurrentHashMap<>();
+
+        public static class GenerationSession {
+            final World world;
+            final EnumParticleTypes particleType;
+            final List<Vec3d> builtParticles = new ArrayList<>();
+
+            GenerationSession(World world, EnumParticleTypes particleType) {
+                this.world = world;
+                this.particleType = particleType;
+            }
+        }
+
         @SubscribeEvent
         public void onServerTick(TickEvent.ServerTickEvent event) {
             if (event.phase == TickEvent.Phase.END) {
                 processBlockTasks();
+                processActiveSessions();
                 processRemovalTasks();
                 processParticleTasks();
             }
@@ -77,26 +175,55 @@ public class CommandSnowflake extends CommandBase {
                 SnowflakeTask task = TASK_QUEUE.poll();
                 if (task instanceof CompletionMarkerTask) {
                     handleCompletionMarker((CompletionMarkerTask) task);
-                    continue;
+                    continue; // 完成标记不计入处理数量
                 }
 
                 if (task.isValid()) {
-                    if (task.replaceAirOnly) {
-                        if (task.world.getBlockState(task.pos).getBlock() == Blocks.AIR) {
-                            task.world.setBlockState(task.pos, task.blockState);
+                    if (task.isParticle) {
+                        GenerationSession session = ACTIVE_SESSIONS.get(task.sessionId);
+                        if (session != null) {
+                            session.builtParticles.add(task.vecPos);
+                        }
+                        processed++;
+                    } else {
+                        if (task.replaceAirOnly) {
+                            if (task.world.getBlockState(task.blockPos).getBlock() == Blocks.AIR) {
+                                task.world.setBlockState(task.blockPos, task.blockState);
+                                processed++;
+                            }
+                        } else {
+                            task.world.setBlockState(task.blockPos, task.blockState);
                             processed++;
                         }
-                    } else {
-                        task.world.setBlockState(task.pos, task.blockState);
-                        processed++;
                     }
                 }
             }
         }
 
+        // 新增：维持正在生成的粒子
+        private void processActiveSessions() {
+            for (GenerationSession session : ACTIVE_SESSIONS.values()) {
+                for (Vec3d pos : session.builtParticles) {
+                    spawnTaskParticle(session.world, pos, session.particleType);
+                }
+            }
+        }
+
         private void handleCompletionMarker(CompletionMarkerTask cmTask) {
-            if (!cmTask.persistent) {
-                REMOVAL_TASKS.add(new RemovalTask(cmTask.world, cmTask.occupied, 200));
+            if (cmTask.isParticle) {
+                // 生成完毕，移除活跃会话池
+                ACTIVE_SESSIONS.remove(cmTask.sessionId);
+
+                if (cmTask.persistent) {
+                    PARTICLE_TASKS.add(new ParticleTask(cmTask.world, cmTask.vecPositions, cmTask.particleType, 1200));
+                } else {
+                    // 如果不持久化，给予 20 tick (1秒) 的余辉时间，让所有粒子同时展示最终完整形态后再消失
+                    PARTICLE_TASKS.add(new ParticleTask(cmTask.world, cmTask.vecPositions, cmTask.particleType, 20));
+                }
+            } else {
+                if (!cmTask.persistent) {
+                    REMOVAL_TASKS.add(new RemovalTask(cmTask.world, cmTask.blockPositions, 200));
+                }
             }
         }
 
@@ -109,19 +236,11 @@ public class CommandSnowflake extends CommandBase {
 
                     if (rt.ticksRemaining <= 0) {
                         for (BlockPos pos : rt.positions) {
-                            // 获取原方块状态
                             IBlockState oldState = rt.world.getBlockState(pos);
-
-                            // 仅在服务端操作
                             if (!rt.world.isRemote) {
-                                // 触发方块破坏特效（粒子 + 音效）
                                 rt.world.playEvent(2001, pos, Block.getStateId(oldState));
-
-                                // 生成雪花粒子
-                                spawnParticles(rt.world, pos);
+                                spawnBlockBreakParticles(rt.world, pos);
                             }
-
-                            // 删除方块
                             rt.world.setBlockState(pos, Blocks.AIR.getDefaultState());
                         }
                         it.remove();
@@ -130,14 +249,20 @@ public class CommandSnowflake extends CommandBase {
             }
         }
 
-        private static void spawnParticles(World world, BlockPos pos) {
+        private static void spawnBlockBreakParticles(World world, BlockPos pos) {
             if (world.isRemote) return;
             ((WorldServer) world).spawnParticle(EnumParticleTypes.SNOW_SHOVEL,
-                    true, // 明确指定 longDistance 为 true
+                    true,
                     pos.getX() + 0.5, pos.getY() + 0.5, pos.getZ() + 0.5,
-                    5,    // 粒子数量
-                    0, 0, 0, // 偏移量
-                    0.05);   // 速度
+                    5, 0.0D, 0.0D, 0.0D, 0.05D);
+        }
+
+        private static void spawnTaskParticle(World world, Vec3d pos, EnumParticleTypes type) {
+            if (world.isRemote) return;
+            ((WorldServer) world).spawnParticle(type,
+                    true,
+                    pos.x, pos.y, pos.z,
+                    1, 0.0D, 0.0D, 0.0D, 0.0D);
         }
 
         private void processParticleTasks() {
@@ -148,8 +273,7 @@ public class CommandSnowflake extends CommandBase {
                     pt.ticksRemaining--;
 
                     if (pt.ticksRemaining > 0) {
-                        pt.positions.forEach(pos ->
-                                spawnParticles(pt.world, pos));
+                        pt.positions.forEach(pos -> spawnTaskParticle(pt.world, pos, pt.particleType));
                     } else {
                         it.remove();
                     }
@@ -160,29 +284,43 @@ public class CommandSnowflake extends CommandBase {
 
     private static class SnowflakeTask {
         final World world;
-        final BlockPos pos;
+        final BlockPos blockPos;
+        final Vec3d vecPos;
         final IBlockState blockState;
+        final EnumParticleTypes particleType;
+        final boolean isParticle;
         final boolean replaceAirOnly;
+        final UUID sessionId;
 
-        SnowflakeTask(World world, BlockPos pos, IBlockState blockState, boolean replaceAirOnly) {
+        SnowflakeTask(World world, BlockPos blockPos, Vec3d vecPos, IBlockState blockState,
+                      EnumParticleTypes particleType, boolean isParticle, boolean replaceAirOnly, UUID sessionId) {
             this.world = world;
-            this.pos = pos;
+            this.blockPos = blockPos;
+            this.vecPos = vecPos;
             this.blockState = blockState;
+            this.particleType = particleType;
+            this.isParticle = isParticle;
             this.replaceAirOnly = replaceAirOnly;
+            this.sessionId = sessionId;
         }
 
         boolean isValid() {
-            return world != null && world.isBlockLoaded(pos);
+            if (world == null) return false;
+            BlockPos targetPos = isParticle ? new BlockPos(vecPos.x, vecPos.y, vecPos.z) : blockPos;
+            return world.isBlockLoaded(targetPos);
         }
     }
 
     private static class CompletionMarkerTask extends SnowflakeTask {
-        final Set<BlockPos> occupied;
+        final Set<BlockPos> blockPositions;
+        final List<Vec3d> vecPositions;
         final boolean persistent;
 
-        CompletionMarkerTask(World world, Set<BlockPos> occupied, boolean persistent, boolean replaceAirOnly) {
-            super(world, BlockPos.ORIGIN, null, replaceAirOnly);
-            this.occupied = occupied;
+        CompletionMarkerTask(World world, Set<BlockPos> blockPositions, List<Vec3d> vecPositions,
+                             boolean persistent, boolean replaceAirOnly, boolean isParticle, EnumParticleTypes particleType, UUID sessionId) {
+            super(world, null, null, null, particleType, isParticle, replaceAirOnly, sessionId);
+            this.blockPositions = blockPositions;
+            this.vecPositions = vecPositions;
             this.persistent = persistent;
         }
     }
@@ -201,93 +339,137 @@ public class CommandSnowflake extends CommandBase {
 
     private static class ParticleTask {
         final World world;
-        final Set<BlockPos> positions;
+        final List<Vec3d> positions;
+        final EnumParticleTypes particleType;
         int ticksRemaining;
 
-        ParticleTask(World world, Set<BlockPos> positions, int ticks) {
+        ParticleTask(World world, List<Vec3d> positions, EnumParticleTypes particleType, int ticks) {
             this.world = world;
             this.positions = positions;
+            this.particleType = particleType;
             this.ticksRemaining = ticks;
         }
     }
 
-    private void generate2DSnowflake(World world, BlockPos center, IBlockState blockState,
-                                     int maxRadius, int numParticles, boolean persistent, boolean replaceAirOnly) {
-        Set<BlockPos> occupied = Collections.synchronizedSet(new HashSet<>());
+    private void generate2DSnowflake(World world, BlockPos center, IBlockState blockState, EnumParticleTypes particleType, boolean isParticle,
+                                     int maxRadius, int numParticles, double pitch, double yaw, double spacing, boolean persistent, boolean replaceAirOnly) {
+
+        Set<Point2D> logicalOccupied = new HashSet<>();
+        Set<BlockPos> visualBlockOccupied = new HashSet<>();
+        List<Vec3d> visualVecOccupied = new ArrayList<>();
         int[] maxRadiusAxis = new int[6];
-        occupied.add(center);
-        SnowflakeHandler.TASK_QUEUE.add(new SnowflakeTask(world, center, blockState, replaceAirOnly));
+
+        double pitchRad = Math.toRadians(pitch);
+        double yawRad = Math.toRadians(yaw);
+
+        UUID sessionId = UUID.randomUUID();
+        if (isParticle) {
+            SnowflakeHandler.ACTIVE_SESSIONS.put(sessionId, new SnowflakeHandler.GenerationSession(world, particleType));
+        }
+
+        logicalOccupied.add(new Point2D(0, 0));
+        queueVisualTask(world, center, new Point2D(0, 0), blockState, particleType, isParticle, replaceAirOnly,
+                pitchRad, yawRad, spacing, visualBlockOccupied, visualVecOccupied, sessionId);
 
         for (int i = 0; i < numParticles; i++) {
-            BlockPos particlePos = spawnParticleAtEdge(center, maxRadius);
+            Point2D particlePos = spawnParticleAtEdge(maxRadius);
             boolean attached = false;
 
             while (!attached) {
                 particlePos = performRandomWalk(world.rand, particlePos);
 
-                if (isOutOfBounds(center, particlePos, maxRadius)) {
-                    particlePos = spawnParticleAtEdge(center, maxRadius);
+                if (isOutOfBounds(particlePos, maxRadius)) {
+                    particlePos = spawnParticleAtEdge(maxRadius);
                 }
 
-                if (checkAttachmentConditions(world, particlePos, occupied)) {
-                    processAttachment(world, center, particlePos, blockState, occupied, maxRadiusAxis, replaceAirOnly);
+                if (checkAttachmentConditions(particlePos, logicalOccupied)) {
+                    processAttachment(world, center, particlePos, blockState, particleType, isParticle,
+                            logicalOccupied, maxRadiusAxis, replaceAirOnly, pitchRad, yawRad, spacing,
+                            visualBlockOccupied, visualVecOccupied, sessionId);
                     attached = true;
                 }
             }
         }
 
-        // 添加完成标记
-        SnowflakeHandler.TASK_QUEUE.add(new CompletionMarkerTask(world, occupied, persistent, replaceAirOnly));
-    }
-    private BlockPos spawnParticleAtEdge(BlockPos center, int radius) {
-        double angle = Math.random() * 2 * Math.PI;
-        return new BlockPos(
-                center.getX() + (int) (radius * Math.cos(angle)),
-                center.getY(),
-                center.getZ() + (int) (radius * Math.sin(angle))
-        );
-
+        SnowflakeHandler.TASK_QUEUE.add(new CompletionMarkerTask(world, visualBlockOccupied, visualVecOccupied, persistent, replaceAirOnly, isParticle, particleType, sessionId));
     }
 
-    private BlockPos performRandomWalk(Random rand, BlockPos currentPos) {
-        switch (rand.nextInt(4)) {
-            case 0: return currentPos.east();
-            case 1: return currentPos.west();
-            case 2: return currentPos.north();
-            default: return currentPos.south();
+    private void queueVisualTask(World world, BlockPos center, Point2D p, IBlockState blockState, EnumParticleTypes particleType,
+                                 boolean isParticle, boolean replaceAirOnly, double pitchRad, double yawRad, double spacing,
+                                 Set<BlockPos> visualBlockOccupied, List<Vec3d> visualVecOccupied, UUID sessionId) {
+
+        double u = p.x * (isParticle ? spacing : 1.0);
+        double v = p.y * (isParticle ? spacing : 1.0);
+
+        double cosP = Math.cos(pitchRad);
+        double sinP = Math.sin(pitchRad);
+        double cosY = Math.cos(yawRad);
+        double sinY = Math.sin(yawRad);
+
+        double dx = u * cosY + v * cosP * sinY;
+        double dy = -v * sinP;
+        double dz = -u * sinY + v * cosP * cosY;
+
+        if (isParticle) {
+            Vec3d vecPos = new Vec3d(center.getX() + 0.5 + dx, center.getY() + 0.5 + dy, center.getZ() + 0.5 + dz);
+            visualVecOccupied.add(vecPos);
+            SnowflakeHandler.TASK_QUEUE.add(new SnowflakeTask(world, null, vecPos, null, particleType, true, replaceAirOnly, sessionId));
+        } else {
+            BlockPos blockPos = new BlockPos(center.getX() + (int) Math.round(dx), center.getY() + (int) Math.round(dy), center.getZ() + (int) Math.round(dz));
+            if (visualBlockOccupied.add(blockPos)) {
+                SnowflakeHandler.TASK_QUEUE.add(new SnowflakeTask(world, blockPos, null, blockState, null, false, replaceAirOnly, sessionId));
+            }
         }
     }
 
-    private boolean checkAttachmentConditions(World world, BlockPos pos, Set<BlockPos> occupied) {
-        return Arrays.asList(pos.north(), pos.south(), pos.east(), pos.west())
-                .stream().anyMatch(occupied::contains);
+    private Point2D spawnParticleAtEdge(int radius) {
+        double angle = Math.random() * 2 * Math.PI;
+        return new Point2D((int) (radius * Math.cos(angle)), (int) (radius * Math.sin(angle)));
     }
-    private boolean isOutOfBounds(BlockPos center, BlockPos pos, int maxRadius) {
-        return center.distanceSq(pos) > (maxRadius + 5) * (maxRadius + 5);
+
+    private Point2D performRandomWalk(Random rand, Point2D p) {
+        switch (rand.nextInt(4)) {
+            case 0: return new Point2D(p.x + 1, p.y);
+            case 1: return new Point2D(p.x - 1, p.y);
+            case 2: return new Point2D(p.x, p.y + 1);
+            default: return new Point2D(p.x, p.y - 1);
+        }
     }
-    private void processAttachment(World world, BlockPos center, BlockPos pos,
-                                   IBlockState blockState, Set<BlockPos> occupied, int[] maxRadiusAxis, boolean replaceAirOnly) {
-        double dx = pos.getX() - center.getX();
-        double dz = pos.getZ() - center.getZ();
-        double theta = Math.atan2(dz, dx);
+
+    private boolean checkAttachmentConditions(Point2D p, Set<Point2D> logicalOccupied) {
+        return logicalOccupied.contains(new Point2D(p.x + 1, p.y)) ||
+                logicalOccupied.contains(new Point2D(p.x - 1, p.y)) ||
+                logicalOccupied.contains(new Point2D(p.x, p.y + 1)) ||
+                logicalOccupied.contains(new Point2D(p.x, p.y - 1));
+    }
+
+    private boolean isOutOfBounds(Point2D p, int maxRadius) {
+        return (p.x * p.x + p.y * p.y) > (maxRadius + 5) * (maxRadius + 5);
+    }
+
+    private void processAttachment(World world, BlockPos center, Point2D pos, IBlockState blockState, EnumParticleTypes particleType,
+                                   boolean isParticle, Set<Point2D> logicalOccupied, int[] maxRadiusAxis, boolean replaceAirOnly,
+                                   double pitchRad, double yawRad, double spacing, Set<BlockPos> visualBlockOccupied, List<Vec3d> visualVecOccupied, UUID sessionId) {
+        double theta = Math.atan2(pos.y, pos.x);
         if (theta < 0) theta += 2 * Math.PI;
 
         int axisIndex = findClosestAxis(theta);
         double angleDiff = Math.abs(theta - AXIS_ANGLES[axisIndex]);
 
         if (shouldAttach(world.rand, angleDiff)) {
-            Set<BlockPos> symmetricSet = generateSymmetricalPositions(pos, center);
-            symmetricSet.forEach(p -> {
-                if (!occupied.contains(p)) {
-                    SnowflakeHandler.TASK_QUEUE.add(new SnowflakeTask(world, p, blockState, replaceAirOnly));
-                    occupied.add(p);
+            Set<Point2D> symmetricSet = generateSymmetricalPositions(pos);
+            for (Point2D p : symmetricSet) {
+                if (!logicalOccupied.contains(p)) {
+                    logicalOccupied.add(p);
+                    queueVisualTask(world, center, p, blockState, particleType, isParticle, replaceAirOnly,
+                            pitchRad, yawRad, spacing, visualBlockOccupied, visualVecOccupied, sessionId);
                 }
-            });
-            updateAxisRadius(center, pos, axisIndex, maxRadiusAxis);
-            enforceAxisContinuity(world, center, blockState, axisIndex, maxRadiusAxis[axisIndex], occupied, replaceAirOnly);
+            }
+            updateAxisRadius(pos, axisIndex, maxRadiusAxis);
+            enforceAxisContinuity(world, center, blockState, particleType, isParticle, axisIndex, maxRadiusAxis[axisIndex],
+                    logicalOccupied, replaceAirOnly, pitchRad, yawRad, spacing, visualBlockOccupied, visualVecOccupied, sessionId);
         }
     }
-
 
     private int findClosestAxis(double theta) {
         int closest = 0;
@@ -303,56 +485,46 @@ public class CommandSnowflake extends CommandBase {
     }
 
     private boolean shouldAttach(Random rand, double angleDiff) {
-        double baseProb = Math.max(0.13, 1 - angleDiff/(Math.PI/8));
-        if (angleDiff < Math.PI/50) baseProb *= 3;
+        double baseProb = Math.max(0.13, 1 - angleDiff / (Math.PI / 8));
+        if (angleDiff < Math.PI / 50) baseProb *= 3;
         return rand.nextDouble() < baseProb;
     }
 
-    private Set<BlockPos> generateSymmetricalPositions(BlockPos pos, BlockPos center) {
-        Set<BlockPos> positions = new HashSet<>(12);
-        int dx = pos.getX() - center.getX();
-        int dz = pos.getZ() - center.getZ();
-
+    private Set<Point2D> generateSymmetricalPositions(Point2D p) {
+        Set<Point2D> positions = new HashSet<>(12);
         for (int k = 0; k < 6; k++) {
             double radian = Math.toRadians(60 * k);
             double cos = Math.cos(radian);
             double sin = Math.sin(radian);
 
-            // 原始旋转
-            int x1 = (int) Math.round(dx * cos - dz * sin);
-            int z1 = (int) Math.round(dx * sin + dz * cos);
-            positions.add(center.add(x1, 0, z1));
+            int x1 = (int) Math.round(p.x * cos - p.y * sin);
+            int y1 = (int) Math.round(p.x * sin + p.y * cos);
+            positions.add(new Point2D(x1, y1));
 
-            // 镜像反射
-            int x2 = (int) Math.round(dx * cos + dz * sin);
-            int z2 = (int) Math.round(dx * sin - dz * cos);
-            positions.add(center.add(x2, 0, z2));
+            int x2 = (int) Math.round(p.x * cos + p.y * sin);
+            int y2 = (int) Math.round(p.x * sin - p.y * cos);
+            positions.add(new Point2D(x2, y2));
         }
         return positions;
     }
 
-    private void updateAxisRadius(BlockPos center, BlockPos pos, int axis, int[] maxRadiusAxis) {
-        int dist = (int) Math.sqrt(
-                (pos.getX()-center.getX())*(pos.getX()-center.getX()) +
-                        (pos.getZ()-center.getZ())*(pos.getZ()-center.getZ())
-        );
+    private void updateAxisRadius(Point2D p, int axis, int[] maxRadiusAxis) {
+        int dist = (int) Math.sqrt(p.x * p.x + p.y * p.y);
         if (dist > maxRadiusAxis[axis]) {
             maxRadiusAxis[axis] = dist;
         }
     }
 
-    private void enforceAxisContinuity(World world, BlockPos center, IBlockState block,
-                                       int axis, int currentRadius, Set<BlockPos> occupied, boolean replaceAirOnly) {
+    private void enforceAxisContinuity(World world, BlockPos center, IBlockState blockState, EnumParticleTypes particleType, boolean isParticle,
+                                       int axis, int currentRadius, Set<Point2D> logicalOccupied, boolean replaceAirOnly,
+                                       double pitchRad, double yawRad, double spacing, Set<BlockPos> visualBlockOccupied, List<Vec3d> visualVecOccupied, UUID sessionId) {
         double angle = AXIS_ANGLES[axis];
         for (int r = 0; r <= currentRadius; r++) {
-            BlockPos p = new BlockPos(
-                    center.getX() + (int)(r * Math.cos(angle)),
-                    center.getY(),
-                    center.getZ() + (int)(r * Math.sin(angle))
-            );
-            if (!occupied.contains(p)) {
-                SnowflakeHandler.TASK_QUEUE.add(new SnowflakeTask(world, p, block, replaceAirOnly));
-                occupied.add(p);
+            Point2D p = new Point2D((int) Math.round(r * Math.cos(angle)), (int) Math.round(r * Math.sin(angle)));
+            if (!logicalOccupied.contains(p)) {
+                logicalOccupied.add(p);
+                queueVisualTask(world, center, p, blockState, particleType, isParticle, replaceAirOnly,
+                        pitchRad, yawRad, spacing, visualBlockOccupied, visualVecOccupied, sessionId);
             }
         }
     }
